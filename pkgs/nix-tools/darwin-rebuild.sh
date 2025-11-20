@@ -21,14 +21,17 @@ showSyntax() {
   echo "               [{--switch-generation | -G} generation] [--verbose...] [-v...]" >&2
   echo "               [-Q] [{--max-jobs | -j} number] [--cores number] [--dry-run]" >&2
   echo "               [--keep-going | -k] [--keep-failed | -K] [--fallback] [--show-trace]" >&2
-  echo "               [--print-build-logs | -L] [--impure] [-I path] [--sudo]" >&2
+  echo "               [--print-build-logs | -L] [--impure] [-I path]" >&2
   echo "               [--option name value] [--arg name value] [--argstr name value]" >&2
   echo "               [--no-flake | [--flake flake]" >&2
   echo "                             [--commit-lock-file] [--recreate-lock-file]" >&2
   echo "                             [--no-update-lock-file] [--no-write-lock-file]" >&2
   echo "                             [--override-input input flake] [--update-input input]" >&2
   echo "                             [--no-registries] [--offline] [--refresh]]" >&2
-  echo "               [--substituters substituters-list] [--log-format log-format] ..." >&2
+  echo "               [--substituters substituters-list] [--log-format log-format]" >&2
+  echo "               [--use-substitutes|--substitute-on-destination|-s]" >&2
+  echo "               [--build-host host] [--target-host host]" >&2
+  echo "               [--sudo|--use-remote-sudo] [--no-ssh-tty] ..." >&2
   exit 1
 }
 
@@ -36,13 +39,208 @@ showSyntax() {
 origArgs=("$@")
 extraMetadataFlags=()
 extraBuildFlags=()
+extraFlakeBuildFlags=()
 extraLockFlags=()
 extraProfileFlags=()
+copyFlags=()
+buildHost=
+targetHost=
+useSudo=
+noSSHTTY=
+verboseScript=
+
+log() {
+  echo "$@" >&2
+}
+
+logVerbose() {
+  if [[ -n $verboseScript ]]; then
+    echo "$@" >&2
+  fi
+}
+
+runCmd() {
+  logVerbose "$" "$@"
+  "$@"
+}
+
+buildHostCmd() {
+  if [ -z "$buildHost" ]; then
+    runCmd "$@"
+  else
+    runCmd ssh $SSHOPTS "$buildHost" "$@"
+  fi
+}
+
+targetHostCmd() {
+  local c=()
+  if [[ "${withSudo:-x}" = 1 ]]; then
+    c=("sudo")
+  fi
+
+  if [ -z "$targetHost" ]; then
+    runCmd "${c[@]}" "$@"
+  else
+    runCmd ssh $SSHOPTS "$targetHost" "${c[@]}" "$@"
+  fi
+}
+
+targetHostSudoCmd() {
+  if [ -z "$targetHost" ]; then
+    runPrivileged "$@"
+    return
+  fi
+  local t=
+  local sshWithTTY="$SSHOPTS"
+
+  if [[ ! "${noSSHTTY:-x}" = 1 ]]; then
+    if [[ -n "$targetHost" ]]; then
+      t="-tt"
+      sshWithTTY="$SSHOPTS $t -o ControlMaster=no -o ControlPersist=no -S none"
+    else
+      t="-t"
+      sshWithTTY="$SSHOPTS $t"
+    fi
+  fi
+
+  if [[ -n "$useSudo" ]]; then
+    withSudo=1 SSHOPTS="$sshWithTTY" targetHostCmd "$@"
+  else
+    SSHOPTS="$sshWithTTY" targetHostCmd "$@"
+  fi
+}
+
+copyToTarget() {
+  if [ "$targetHost" = "$buildHost" ]; then
+    return
+  fi
+
+  if [ -z "$targetHost" ] && [ -z "$buildHost" ]; then
+    return
+  fi
+
+  if [ -z "$targetHost" ]; then
+    logVerbose "Running nix-copy-closure with these NIX_SSHOPTS: $SSHOPTS"
+    NIX_SSHOPTS=$SSHOPTS runCmd nix-copy-closure "${copyFlags[@]}" --from "$buildHost" "$1"
+  elif [ -z "$buildHost" ]; then
+    logVerbose "Running nix-copy-closure with these NIX_SSHOPTS: $SSHOPTS"
+    NIX_SSHOPTS=$SSHOPTS runCmd nix-copy-closure "${copyFlags[@]}" --to "$targetHost" "$1"
+  else
+    buildHostCmd nix-copy-closure "${copyFlags[@]}" --to "$targetHost" "$1"
+  fi
+}
+
+nixLegacyBuild() {
+  if [ -z "$buildHost" ]; then
+    runCmd nix-build "$@"
+  else
+    local instArgs=()
+    local buildArgs=()
+    local drv=
+    while [ "$#" -gt 0 ]; do
+      local i=$1; shift 1
+      case $i in
+        -o)
+          local out=$1; shift 1
+          buildArgs+=("--add-root" "$out" "--indirect")
+          ;;
+        -A)
+          local j=$1; shift 1
+          instArgs+=("$i" "$j")
+          ;;
+        -I)
+          shift 1
+          ;;
+        --no-out-link)
+          ;;
+        --arg|--argstr)
+          shift 2
+          ;;
+        --substituters)
+          shift 1
+          ;;
+        "<"*)
+          instArgs+=("$i")
+          ;;
+        *)
+          buildArgs+=("$i")
+          ;;
+      esac
+    done
+
+    drv="$(runCmd nix-instantiate "${instArgs[@]}" "${extraBuildFlags[@]}")"
+    if [ -a "$drv" ]; then
+      logVerbose "Running nix-copy-closure with these NIX_SSHOPTS: $SSHOPTS"
+      NIX_SSHOPTS=$SSHOPTS runCmd nix-copy-closure "${copyFlags[@]}" --to "$buildHost" "$drv"
+      buildHostCmd nix-store -r "$drv" "${buildArgs[@]}"
+    else
+      log "nix-instantiate failed"
+      exit 1
+    fi
+  fi
+}
+
+nixFlakeBuild() {
+  if [ -z "$buildHost" ]; then
+    runCmd nix "${flakeFlags[@]}" build "${extraFlakeBuildFlags[@]}" "$@"
+    readlink -f ./result
+  else
+    local attr=$1
+    shift 1
+    local evalArgs=()
+    local buildArgs=()
+    local drv=
+
+    while [ "$#" -gt 0 ]; do
+      local i=$1; shift 1
+      case $i in
+        --recreate-lock-file|--no-update-lock-file|--no-write-lock-file|--no-registries|--commit-lock-file)
+          evalArgs+=("$i")
+          ;;
+        --update-input)
+          local j=$1; shift 1
+          evalArgs+=("$i" "$j")
+          ;;
+        --override-input)
+          local j=$1; shift 1
+          local k=$1; shift 1
+          evalArgs+=("$i" "$j" "$k")
+          ;;
+        --impure)
+          ;;
+        *)
+          buildArgs+=("$i")
+          ;;
+      esac
+    done
+
+    local evalExtraFlags=()
+    for flag in "${extraBuildFlags[@]}"; do
+      case "$flag" in
+        --no-link)
+          continue
+          ;;
+        *)
+          evalExtraFlags+=("$flag")
+          ;;
+      esac
+    done
+
+    drv="$(runCmd nix "${flakeFlags[@]}" eval --raw "${attr}.drvPath" "${evalArgs[@]}" "${evalExtraFlags[@]}")"
+    if [ -a "$drv" ]; then
+      logVerbose "Running nix with these NIX_SSHOPTS: $SSHOPTS"
+      NIX_SSHOPTS=$SSHOPTS runCmd nix "${flakeFlags[@]}" copy "${copyFlags[@]}" --derivation --to "ssh://$buildHost" "$drv"
+      buildHostCmd nix-store -r "$drv" "${buildArgs[@]}"
+    else
+      log "nix eval failed"
+      exit 1
+    fi
+  fi
+}
 profile=@profile@
 action=
 flake=
 noFlake=
-useSudo=
 
 while [ $# -gt 0 ]; do
   i=$1; shift 1
@@ -56,6 +254,9 @@ while [ $# -gt 0 ]; do
     --show-trace|--keep-going|--keep-failed|--verbose|-v|-vv|-vvv|-vvvv|-vvvvv|--fallback|--offline)
       extraMetadataFlags+=("$i")
       extraBuildFlags+=("$i")
+      if [[ "$i" == --verbose || "$i" == -v* ]]; then
+        verboseScript=1
+      fi
       ;;
     --no-build-hook|--dry-run|-k|-K|-Q)
       extraBuildFlags+=("$i")
@@ -88,9 +289,6 @@ while [ $# -gt 0 ]; do
       ;;
     --no-flake)
       noFlake=1
-      ;;
-    --sudo)
-      useSudo=1
       ;;
     -L|-vL|--print-build-logs|--impure|--recreate-lock-file|--no-update-lock-file|--no-write-lock-file|--no-registries|--commit-lock-file|--refresh)
       extraLockFlags+=("$i")
@@ -128,6 +326,7 @@ while [ $# -gt 0 ]; do
       fi
       if [ "$1" != system ]; then
         profile="/nix/var/nix/profiles/system-profiles/$1"
+        mkdir -p -m 0755 "$(dirname "$profile")"
       fi
       shift 1
       ;;
@@ -140,6 +339,31 @@ while [ $# -gt 0 ]; do
       extraMetadataFlags+=("$i" "$j")
       extraBuildFlags+=("$i" "$j")
       ;;
+    --use-substitutes|--substitute-on-destination|-s)
+      copyFlags+=("-s")
+      ;;
+    --build-host)
+      if [ -z "$1" ]; then
+        echo "$0: '$i' requires an argument"
+        exit 1
+      fi
+      buildHost="$1"
+      shift 1
+      ;;
+    --target-host)
+      if [ -z "$1" ]; then
+        echo "$0: '$i' requires an argument"
+        exit 1
+      fi
+      targetHost="$1"
+      shift 1
+      ;;
+    --sudo|--use-remote-sudo)
+      useSudo=1
+      ;;
+    --no-ssh-tty)
+      noSSHTTY=1
+      ;;
     *)
       echo "$0: unknown option '$i'"
       exit 1
@@ -150,7 +374,7 @@ done
 if [ -z "$action" ]; then showSyntax; fi
 
 # Only escalate via sudo(8) if we are not already root.
-if [[ $(id -u) -eq 0 ]]; then
+if [[ -z $targetHost && $(id -u) -eq 0 ]]; then
   useSudo=
 fi
 
@@ -168,14 +392,27 @@ runPrivileged() {
   fi
 }
 
-if [[ $action =~ ^(switch|activate|rollback|check)$ && $(id -u) -ne 0 && -z $useSudo ]]; then
+if [[ -z $targetHost && $action =~ ^(switch|activate|rollback|check)$ && $(id -u) -ne 0 && -z $useSudo ]]; then
   printf >&2 '%s: system activation must now be run as root (or pass --sudo)\n' "$0"
   exit 1
 fi
 
-if [[ $action =~ ^(switch|rollback)$ && $profile != "@profile@" ]]; then
-  runPrivileged mkdir -p -m 0755 "$(dirname "$profile")"
+tmpDir=$(mktemp -d "${TMPDIR:-/tmp}/darwin-rebuild.XXXXXX")
+if [[ ${#tmpDir} -ge 60 ]]; then
+  rmdir "$tmpDir"
+  tmpDir=$(TMPDIR=/tmp mktemp -d darwin-rebuild.XXXXXX)
 fi
+
+cleanup() {
+  for ctrl in "$tmpDir"/ssh-*; do
+    ssh -o ControlPath="$ctrl" -O exit dummyhost 2>/dev/null || true
+  done
+  rm -rf "$tmpDir"
+}
+trap cleanup EXIT
+
+SSHOPTS=${NIX_SSHOPTS:-}
+SSHOPTS="$SSHOPTS -o ControlMaster=auto -o ControlPath=$tmpDir/ssh-%n -o ControlPersist=60"
 
 flakeFlags=(--extra-experimental-features 'nix-command flakes')
 
@@ -193,14 +430,21 @@ if [[ -n "$flake" ]]; then
        flakeAttr="${BASH_REMATCH[2]}"
     fi
     if [[ -z "$flakeAttr" ]]; then
-      flakeAttr=$(scutil --get LocalHostName)
+      if [ -n "$targetHost" ]; then
+        if ! flakeAttr=$(targetHostCmd scutil --get LocalHostName); then
+          flakeAttr=$(targetHostCmd hostname || true)
+        fi
+      else
+        flakeAttr=$(scutil --get LocalHostName)
+      fi
+      : "${flakeAttr:=default}"
     fi
     flakeAttr=darwinConfigurations.${flakeAttr}
 fi
 
 if [ "$action" != build ]; then
   if [ -n "$flake" ]; then
-    extraBuildFlags+=("--no-link")
+    extraFlakeBuildFlags+=("--no-link")
   else
     extraBuildFlags+=("--no-out-link")
   fi
@@ -218,42 +462,73 @@ fi
 if [ "$action" = switch ] || [ "$action" = build ] || [ "$action" = check ] || [ "$action" = changelog ]; then
   echo "building the system configuration..." >&2
   if [ -z "$flake" ]; then
-    systemConfig="$(nix-build '<darwin>' "${extraBuildFlags[@]}" -A system)"
+    systemConfig="$(nixLegacyBuild '<darwin>' "${extraBuildFlags[@]}" -A system)"
   else
-    systemConfig=$(nix "${flakeFlags[@]}" build --json \
-      "${extraBuildFlags[@]}" "${extraLockFlags[@]}" \
-      -- "$flake#$flakeAttr.system" \
-      | jq -r '.[0].outputs.out')
+    if [ -n "$buildHost" ]; then
+      systemConfig="$(nixFlakeBuild "$flake#$flakeAttr.system" "${extraBuildFlags[@]}" "${extraLockFlags[@]}")"
+    else
+      systemConfig=$(
+        nix "${flakeFlags[@]}" build --json \
+          "${extraFlakeBuildFlags[@]}" "${extraBuildFlags[@]}" "${extraLockFlags[@]}" \
+          -- "$flake#$flakeAttr.system" \
+          | jq -r '.[0].outputs.out'
+      )
+    fi
   fi
+  copyToTarget "$systemConfig"
 fi
 
 if [ "$action" = list ]; then
-  nix-env -p "$profile" "${extraProfileFlags[@]}"
+  targetHostCmd nix-env -p "$profile" "${extraProfileFlags[@]}"
 fi
 
 if [ "$action" = rollback ]; then
-  runPrivileged nix-env -p "$profile" "${extraProfileFlags[@]}"
-  systemConfig="$(cat $profile/systemConfig)"
+  targetHostSudoCmd nix-env -p "$profile" "${extraProfileFlags[@]}"
+  if [ -n "$targetHost" ]; then
+    systemConfig="$(
+      targetHostSudoCmd cat "$profile/systemConfig" | tr -d '\r'
+    )"
+  else
+    systemConfig="$(cat "$profile/systemConfig")"
+  fi
 fi
 
 if [ "$action" = activate ]; then
-  systemConfig=$(readlink -f "${0%*/sw/bin/darwin-rebuild}")
+  if [ -n "$targetHost" ]; then
+    systemConfig="$(
+      targetHostSudoCmd cat "$profile/systemConfig" | tr -d '\r'
+    )"
+  else
+    systemConfig=$(readlink -f "${0%*/sw/bin/darwin-rebuild}")
+  fi
 fi
 
 if [ -z "$systemConfig" ]; then exit 0; fi
 
 if [ "$action" = switch ]; then
-  runPrivileged nix-env -p "$profile" --set "$systemConfig"
+  targetHostSudoCmd nix-env -p "$profile" --set "$systemConfig"
 fi
 
 if [ "$action" = switch ] || [ "$action" = activate ] || [ "$action" = rollback ]; then
-  runPrivileged "$systemConfig/activate"
+  if [ -n "$targetHost" ]; then
+    targetHostSudoCmd "$systemConfig/activate"
+  else
+    runPrivileged "$systemConfig/activate"
+  fi
 fi
 
 if [ "$action" = changelog ]; then
-  ${PAGER:-less} -- "$systemConfig/darwin-changes"
+  if [ -n "$targetHost" ]; then
+    targetHostCmd cat "$systemConfig/darwin-changes" | ${PAGER:-less}
+  else
+    ${PAGER:-less} -- "$systemConfig/darwin-changes"
+  fi
 fi
 
 if [ "$action" = check ]; then
-  runPrivileged env checkActivation=1 "$systemConfig/activate"
+  if [ -n "$targetHost" ]; then
+    targetHostSudoCmd env checkActivation=1 "$systemConfig/activate"
+  else
+    runPrivileged env checkActivation=1 "$systemConfig/activate"
+  fi
 fi
