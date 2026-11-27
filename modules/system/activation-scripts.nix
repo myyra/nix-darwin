@@ -111,9 +111,19 @@ in
         exit 2
       fi
 
-      ${cfg.activationScripts.preActivation.text}
+      # Pass check mode as an argument because the shebang clears the
+      # environment. Pre-activation hooks can already change system state.
+      if [[ ''${1-} != --check ]]; then
+        :
+        ${cfg.activationScripts.preActivation.text}
+      fi
 
       ${cfg.activationScripts.checks.text}
+      if [[ ''${1-} == --check ]]; then
+        echo "ok" >&2
+        exit 0
+      fi
+
       ${cfg.activationScripts.createRun.text}
       ${cfg.activationScripts.extraActivation.text}
       ${cfg.activationScripts.groups.text}

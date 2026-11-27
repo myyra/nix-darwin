@@ -122,10 +122,16 @@ in
         chmod u+x $out/activate
         unset activationScript
 
+        cat > $out/activate-check <<'EOF'
+        #!/bin/sh
+        exec "''${0%/*}/activate" --check
+        EOF
+        chmod u+x $out/activate-check
+
         # We exclude the warnings for `…` in single‐quote strings and
         # non‐ASCII quotation marks as they are noisy and lead to a lot
         # of false positives in our user‐facing output:
-        shellcheck --exclude=SC2016,SC1112 $out/activate
+        shellcheck --exclude=SC2016,SC1112 $out/activate $out/activate-check
 
         echo -n "$systemConfig" > $out/systemConfig
 

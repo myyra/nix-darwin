@@ -81,22 +81,23 @@ targetHostCmd() {
   if [ -z "$targetHost" ]; then
     runCmd "${c[@]}" "$@"
   else
-    runCmd ssh $SSHOPTS "$targetHost" "${c[@]}" "$@"
+    local arg remoteCommand= escapedQuote="'\\''"
+    for arg in "${c[@]}" "$@"; do
+      remoteCommand+="'${arg//\'/$escapedQuote}' "
+    done
+    runCmd ssh $SSHOPTS "$targetHost" "$remoteCommand"
   fi
 }
 
 targetHostSudoCmd() {
-  local t=
-  local sshWithTTY="$SSHOPTS"
+  if [ -z "$targetHost" ]; then
+    runCmd "$@"
+    return
+  fi
 
-  if [[ ! "${noSSHTTY:-x}" = 1 ]]; then
-    if [[ -n "$targetHost" ]]; then
-      t="-tt"
-      sshWithTTY="$SSHOPTS $t -o ControlMaster=no -o ControlPersist=no -S none"
-    else
-      t="-t"
-      sshWithTTY="$SSHOPTS $t"
-    fi
+  local sshWithTTY="$SSHOPTS"
+  if [ -z "$noSSHTTY" ]; then
+    sshWithTTY="$SSHOPTS -tt -o ControlMaster=no -o ControlPersist=no -S none"
   fi
 
   if [[ -n "$useSudo" ]]; then
@@ -234,6 +235,7 @@ nixFlakeBuild() {
   fi
 }
 profile=@profile@
+systemConfig=
 action=
 flake=
 noFlake=
@@ -322,7 +324,6 @@ while [ $# -gt 0 ]; do
       fi
       if [ "$1" != system ]; then
         profile="/nix/var/nix/profiles/system-profiles/$1"
-        mkdir -p -m 0755 "$(dirname "$profile")"
       fi
       shift 1
       ;;
@@ -369,8 +370,8 @@ done
 
 if [ -z "$action" ]; then showSyntax; fi
 
-if [[ $action =~ ^switch|activate|rollback|check$ && -z "$targetHost" && $(id -u) -ne 0 ]]; then
-  printf >&2 '%s: system activation must now be run as root\n' "$0"
+if [[ -z $targetHost && $action =~ ^(switch|activate|rollback|check)$ && $(id -u) -ne 0 ]]; then
+  printf >&2 '%s: system activation must be run as root\n' "$0"
   exit 1
 fi
 
@@ -390,6 +391,14 @@ trap cleanup EXIT
 
 SSHOPTS=${NIX_SSHOPTS:-}
 SSHOPTS="$SSHOPTS -o ControlMaster=auto -o ControlPath=$tmpDir/ssh-%n -o ControlPersist=60"
+
+if [[ -n $targetHost && -z $useSudo && $action =~ ^(switch|activate|rollback|check)$ ]]; then
+  targetUid=$(targetHostCmd id -u)
+  if [[ $targetUid != 0 ]]; then
+    printf >&2 '%s: system activation must be run as root on %s; use --use-remote-sudo\n' "$0" "$targetHost"
+    exit 1
+  fi
+fi
 
 flakeFlags=(--extra-experimental-features 'nix-command flakes')
 
@@ -461,37 +470,25 @@ fi
 
 if [ "$action" = rollback ]; then
   targetHostSudoCmd nix-env -p "$profile" "${extraProfileFlags[@]}"
-  if [ -n "$targetHost" ]; then
-    systemConfig="$(
-      targetHostSudoCmd cat "$profile/systemConfig" | tr -d '\r'
-    )"
-  else
-    systemConfig="$(cat "$profile/systemConfig")"
-  fi
 fi
 
-if [ "$action" = activate ]; then
-  if [ -n "$targetHost" ]; then
-    systemConfig="$(
-      targetHostSudoCmd cat "$profile/systemConfig" | tr -d '\r'
-    )"
-  else
-    systemConfig=$(readlink -f "${0%*/sw/bin/darwin-rebuild}")
-  fi
+if [[ $action == activate && -z $targetHost ]]; then
+  systemConfig=$(readlink -f "${0%*/sw/bin/darwin-rebuild}")
+elif [[ $action == activate || $action == rollback ]]; then
+  systemConfig=$(targetHostCmd cat "$profile/systemConfig")
 fi
 
 if [ -z "$systemConfig" ]; then exit 0; fi
 
 if [ "$action" = switch ]; then
+  if [ "$profile" != @profile@ ]; then
+    targetHostSudoCmd mkdir -p -m 0755 "$(dirname "$profile")"
+  fi
   targetHostSudoCmd nix-env -p "$profile" --set "$systemConfig"
 fi
 
-if [ "$action" = switch ] || [ "$action" = activate ] || [ "$action" = rollback ]; then
-  if [ -n "$targetHost" ]; then
-    targetHostSudoCmd "$systemConfig/activate"
-  else
-    "$systemConfig/activate"
-  fi
+if [[ $action == switch || $action == activate || $action == rollback ]]; then
+  targetHostSudoCmd "$systemConfig/activate"
 fi
 
 if [ "$action" = changelog ]; then
@@ -503,10 +500,9 @@ if [ "$action" = changelog ]; then
 fi
 
 if [ "$action" = check ]; then
-  if [ -n "$targetHost" ]; then
-    targetHostSudoCmd env checkActivation=1 "$systemConfig/activate"
-  else
-    export checkActivation=1
-    "$systemConfig/activate"
+  if ! targetHostCmd test -x "$systemConfig/activate-check"; then
+    printf >&2 '%s: %s has no activate-check entry point; rebuild with a nix-darwin version that provides it\n' "$0" "$systemConfig"
+    exit 1
   fi
+  targetHostSudoCmd "$systemConfig/activate-check"
 fi
